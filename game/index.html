@@ -1,0 +1,1079 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tideglass Tactics — turn-based grid battles on a drowning coast</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a1622; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: grid; place-items: center;
+          background: radial-gradient(1200px 700px at 50% 30%, #14324a 0%, #0a1622 70%); }
+  canvas { width: min(100vw, calc(100vh * 1.6)); height: auto; aspect-ratio: 8 / 5;
+           box-shadow: 0 24px 80px rgba(0,0,0,.55); border-radius: 10px; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden;
+            clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="800" tabindex="0"
+    aria-label="Tideglass Tactics: a turn-based tactics game. Click a hero to see its move and attack ranges, click a highlighted tile to move, click an enemy in range to attack, then end your turn and the drowned host replies."></canvas>
+</div>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ============================================================
+   Tideglass Tactics
+   A complete turn-based tactics game in one static file.
+   Five lantern-wardens hold a drowning coast against the
+   drowned host across three missions. Grid movement with
+   terrain costs, attack ranges, cover and high ground,
+   counterattacks, one signature ability per hero, an enemy
+   AI that hunts the weakest reachable hero, and a boss.
+   Mouse and keyboard. No network, no libraries.
+   ============================================================ */
+
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+const W = 1280, H = 800;
+
+/* ---------- deterministic rng (seeded, so screenshots repeat) ---------- */
+let rngState = 123456789;
+function seedRng(n) { rngState = (n >>> 0) || 1; }
+function rnd() { rngState ^= rngState << 13; rngState ^= rngState >>> 17; rngState ^= rngState << 5; return ((rngState >>> 0) % 100000) / 100000; }
+function randInt(a, b) { return a + Math.floor(rnd() * (b - a + 1)); }
+function pick(arr) { return arr[Math.floor(rnd() * arr.length)]; }
+
+/* ---------- board geometry ---------- */
+const COLS = 11, ROWS = 8, TILE = 76;
+const BX = 36, BY = 118;                       // board origin
+const tileX = x => BX + x * TILE;
+const tileY = y => BY + y * TILE;
+const inBoard = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS;
+const manhattan = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+
+/* ---------- terrain ----------
+   . sand    plain, cost 1
+   g grass   plain, cost 1
+   f forest  cost 2, cover: -2 damage taken, blocks nothing
+   r rock    cost 2, high ground: +2 damage dealt
+   ~ water   impassable, animated
+   s shrine  cost 1, heals 4 HP at the start of your turn  */
+const TERRAIN = {
+  '.': { name: 'Sand',       cost: 1, cover: 0, high: 0 },
+  'g': { name: 'Grass',      cost: 1, cover: 0, high: 0 },
+  'f': { name: 'Pine copse', cost: 2, cover: 2, high: 0 },
+  'r': { name: 'Rock shelf', cost: 2, cover: 0, high: 2 },
+  '~': { name: 'Deep water', cost: 99, cover: 0, high: 0 },
+  's': { name: 'Lantern shrine', cost: 1, cover: 0, high: 0, heal: 4 },
+};
+
+/* ---------- unit classes ---------- */
+const CLASSES = {
+  warden:    { label: 'Lantern Warden', icon: 'W', hp: 34, move: 4, atk: 11, def: 3, range: [1, 1], speed: 5,
+               color: '#f2b544', dark: '#8a5a12', ability: 'Shield Slam', abilityText: 'Smash an adjacent foe for 8 and stun it for a turn.' },
+  archer:    { label: 'Gull Archer', icon: 'A', hp: 22, move: 4, atk: 10, def: 1, range: [2, 3], speed: 7,
+               color: '#7fd08c', dark: '#2e6b3a', ability: 'Piercing Volley', abilityText: 'Shoot through a line: every foe in a row or column within 4 takes 9.' },
+  tidecaller:{ label: 'Tidecaller', icon: 'T', hp: 20, move: 3, atk: 12, def: 0, range: [2, 3], speed: 4,
+               color: '#5ec8e6', dark: '#1d5f78', ability: 'Breakwater', abilityText: 'A wave crashes on a 3x3 area within 4: 9 damage to every foe there.' },
+  scout:     { label: 'Reef Scout', icon: 'S', hp: 24, move: 6, atk: 9, def: 1, range: [1, 1], speed: 9,
+               color: '#c792ea', dark: '#5e3590', ability: 'Shadowstep', abilityText: 'Slip up to 4 tiles anywhere; your next attack this turn deals +5.' },
+  mender:    { label: 'Mender', icon: 'M', hp: 23, move: 4, atk: 7, def: 1, range: [1, 2], speed: 6,
+               color: '#f6e3b4', dark: '#97762c', ability: 'Kindle', abilityText: 'Restore 14 HP to an ally within 3 (or yourself) and cleanse stun.' },
+  husk:      { label: 'Drowned Husk', icon: 'h', hp: 20, move: 4, atk: 9, def: 1, range: [1, 1], speed: 3, color: '#6f9aa8', dark: '#33525e' },
+  spitter:   { label: 'Brine Spitter', icon: 'b', hp: 16, move: 3, atk: 9, def: 0, range: [2, 3], speed: 4, color: '#8fd0b2', dark: '#356b4e' },
+  brute:     { label: 'Hull Brute', icon: 'B', hp: 38, move: 3, atk: 13, def: 3, range: [1, 1], speed: 2, color: '#a8845e', dark: '#5c4225' },
+  wraith:    { label: 'Mist Wraith', icon: 'w', hp: 15, move: 6, atk: 10, def: 0, range: [1, 1], speed: 8, color: '#b8c4e8', dark: '#4a5890' },
+  tyrant:    { label: 'The Tide Tyrant', icon: 'Y', hp: 64, move: 3, atk: 15, def: 4, range: [1, 2], speed: 3, color: '#e66a6a', dark: '#7c2626', boss: true },
+};
+
+/* ---------- missions ---------- */
+const MISSIONS = [
+  {
+    name: 'Mission 1 — The Sunken Causeway',
+    objective: 'Defeat the drowned host before the tide takes the causeway.',
+    map: [
+      'gg..ff...gg',
+      'g..f....r.g',
+      '..~~..f....',
+      '.g~~.ss..f.',
+      '....~~...r.',
+      'f..g~~..g..',
+      '.r....f..g.',
+      'gg..g....gg',
+    ],
+    heroes: [['warden',1,6],['archer',0,4],['tidecaller',1,7],['scout',2,5],['mender',0,6]],
+    foes:   [['husk',8,1],['husk',9,3],['spitter',10,2],['husk',8,5],['wraith',9,6],['spitter',10,5],['brute',9,4]],
+  },
+  {
+    name: 'Mission 2 — Pines Above the Flood',
+    objective: 'Hold the pine ridge. Forest cover blunts every blow.',
+    map: [
+      'ff.g..r..ff',
+      'f..gg...g.f',
+      '.g.~~.f....',
+      '..f~~..ss.r',
+      'r...~~.....',
+      '..g..f..~~.',
+      '.f..g...~~g',
+      'gg.r..f..gg',
+    ],
+    heroes: [['warden',1,4],['archer',0,2],['tidecaller',1,6],['scout',2,3],['mender',0,5]],
+    foes:   [['wraith',9,1],['husk',8,2],['spitter',10,3],['brute',8,4],['husk',9,5],['wraith',10,6],['spitter',9,7],['husk',7,3]],
+  },
+  {
+    name: 'Mission 3 — The Tide Tyrant',
+    objective: 'Break the Tyrant on its rock shelf. End the drowning.',
+    map: [
+      'g..r....r.g',
+      '.f...~~..f.',
+      '....~~~~...',
+      'r..g.ss.g.r',
+      '...~~~~....',
+      '.f..~~~~.f.',
+      'g..r....r.g',
+      'gg..g..g.gg',
+    ],
+    heroes: [['warden',1,6],['archer',0,3],['tidecaller',1,7],['scout',2,4],['mender',0,5]],
+    foes:   [['tyrant',9,3],['brute',8,2],['brute',8,5],['spitter',10,1],['spitter',10,6],['wraith',7,3],['wraith',7,4],['husk',9,6]],
+  },
+];
+
+/* ---------- game state ---------- */
+const G = {
+  phase: 'title',          // title | player | enemy | won | lost | campaign
+  mission: 0, round: 1,
+  grid: [], units: [], nextId: 1,
+  selected: null, hover: null, cursor: { x: 1, y: 6 },
+  mode: 'move',            // move | ability
+  reachable: new Map(),    // "x,y" -> {cost, path:[{x,y}]}
+  floaters: [], particles: [], log: [],
+  busy: false, sound: true, shake: 0, time: 0,
+  stats: { dealt: 0, taken: 0, kills: 0, healed: 0 },
+  banner: '', bannerUntil: 0,
+};
+const key = (x, y) => x + ',' + y;
+const unitAt = (x, y) => G.units.find(u => u.hp > 0 && u.x === x && u.y === y) || null;
+const heroes = () => G.units.filter(u => u.side === 'hero' && u.hp > 0);
+const foes = () => G.units.filter(u => u.side === 'foe' && u.hp > 0);
+const terrainAt = (x, y) => TERRAIN[G.grid[y][x]];
+
+function makeUnit(side, cls, x, y, name) {
+  const c = CLASSES[cls];
+  return {
+    id: G.nextId++, side, cls, name: name || c.label, icon: c.icon,
+    x, y, px: tileX(x) + TILE / 2, py: tileY(y) + TILE / 2,
+    hp: c.hp, maxHp: c.hp, move: c.move, atk: c.atk, def: c.def,
+    range: c.range.slice(), speed: c.speed, color: c.color, dark: c.dark,
+    ap: 2, cd: 0, stunned: false, bonus: 0, flash: 0, dead: 0, boss: !!c.boss,
+    ability: c.ability || null, abilityText: c.abilityText || '',
+  };
+}
+const HERO_NAMES = { warden: 'Bram the Warden', archer: 'Sella Gullwing', tidecaller: 'Noor Tidecaller', scout: 'Pip Reefrunner', mender: 'Auntie Kindle' };
+
+function loadMission(idx) {
+  const m = MISSIONS[idx];
+  G.mission = idx; G.round = 1; G.grid = m.map.map(r => r.split(''));
+  G.units = []; G.selected = null; G.mode = 'move'; G.floaters = []; G.particles = [];
+  G.stats = { dealt: 0, taken: 0, kills: 0, healed: 0 };
+  for (const [cls, x, y] of m.heroes) G.units.push(makeUnit('hero', cls, x, y, HERO_NAMES[cls]));
+  for (const [cls, x, y] of m.foes) G.units.push(makeUnit('foe', cls, x, y));
+  G.phase = 'player'; G.busy = false;
+  G.log = [m.objective];
+  say(m.name + '. ' + m.objective);
+  banner(m.name);
+}
+function say(text) { statusEl.textContent = text; }
+function logLine(text) { G.log.unshift(text); if (G.log.length > 7) G.log.length = 7; }
+function banner(text) { G.banner = text; G.bannerUntil = G.time + 2200; }
+/* ---------- movement: Dijkstra over terrain costs ---------- */
+function computeReachable(unit) {
+  const dist = new Map(), prev = new Map();
+  const start = key(unit.x, unit.y);
+  dist.set(start, 0);
+  const open = [{ x: unit.x, y: unit.y, d: 0 }];
+  while (open.length) {
+    open.sort((a, b) => a.d - b.d);
+    const cur = open.shift();
+    if (cur.d > dist.get(key(cur.x, cur.y))) continue;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nx = cur.x + dx, ny = cur.y + dy;
+      if (!inBoard(nx, ny)) continue;
+      const t = terrainAt(nx, ny);
+      if (t.cost >= 99) continue;
+      const occ = unitAt(nx, ny);
+      if (occ && occ.id !== unit.id) continue;      // cannot pass through anyone
+      const nd = cur.d + t.cost;
+      if (nd > unit.move) continue;
+      const k = key(nx, ny);
+      if (dist.has(k) && dist.get(k) <= nd) continue;
+      dist.set(k, nd); prev.set(k, key(cur.x, cur.y));
+      open.push({ x: nx, y: ny, d: nd });
+    }
+  }
+  const out = new Map();
+  for (const [k, d] of dist) {
+    if (k === start) continue;
+    const path = [];
+    let c = k;
+    while (c && c !== start) { const [px, py] = c.split(',').map(Number); path.unshift({ x: px, y: py }); c = prev.get(c); }
+    const [x, y] = k.split(',').map(Number);
+    out.set(k, { x, y, cost: d, path });
+  }
+  return out;
+}
+function attackableFrom(unit, x, y) {
+  return G.units.filter(u => u.hp > 0 && u.side !== unit.side &&
+    Math.abs(u.x - x) + Math.abs(u.y - y) >= unit.range[0] &&
+    Math.abs(u.x - x) + Math.abs(u.y - y) <= unit.range[1]);
+}
+function damagePreview(attacker, defender, fromX, fromY) {
+  const ax = fromX === undefined ? attacker.x : fromX;
+  const ay = fromY === undefined ? attacker.y : fromY;
+  let dmg = attacker.atk + (attacker.bonus || 0) - defender.def;
+  dmg += terrainAt(ax, ay).high;                    // rock shelf
+  dmg -= terrainAt(defender.x, defender.y).cover;   // pine copse
+  return Math.max(1, dmg);
+}
+
+/* ---------- sound: tiny WebAudio bleeps, no assets ---------- */
+let audioCtx = null;
+function beep(freq, dur, type, gain) {
+  if (!G.sound) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.05, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + (dur || 0.12));
+    o.connect(g).connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + (dur || 0.12));
+  } catch (e) { /* sound is decoration; never break the game for it */ }
+}
+const sfx = {
+  select: () => beep(660, 0.07, 'triangle', 0.04),
+  move: () => beep(330, 0.09, 'sine', 0.035),
+  hit: () => { beep(150, 0.14, 'square', 0.05); beep(90, 0.18, 'sawtooth', 0.04); },
+  crit: () => { beep(880, 0.1, 'square', 0.05); beep(1320, 0.16, 'square', 0.04); },
+  heal: () => { beep(523, 0.12, 'sine', 0.04); beep(784, 0.18, 'sine', 0.04); },
+  death: () => beep(110, 0.35, 'sawtooth', 0.05),
+  win: () => [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'triangle', 0.05), i * 130)),
+  lose: () => [392, 330, 262, 196].forEach((f, i) => setTimeout(() => beep(f, 0.26, 'triangle', 0.05), i * 160)),
+};
+
+/* ---------- effects ---------- */
+function floater(x, y, text, color, big) {
+  G.floaters.push({ x: tileX(x) + TILE / 2, y: tileY(y) + 14, text, color, big: !!big, born: G.time });
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < (n || 14); i++) {
+    const a = rnd() * Math.PI * 2, sp = 0.6 + rnd() * 2.2;
+    G.particles.push({ x: tileX(x) + TILE / 2, y: tileY(y) + TILE / 2,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.8, color, born: G.time, life: 420 + rnd() * 380 });
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- combat ---------- */
+function applyDamage(attacker, defender, raw, opts) {
+  opts = opts || {};
+  const crit = !opts.noCrit && rnd() < 0.12;
+  let dmg = Math.max(1, raw + randInt(-1, 2));
+  if (crit) dmg = Math.round(dmg * 1.6);
+  defender.hp -= dmg; defender.flash = 1;
+  floater(defender.x, defender.y, (crit ? 'CRIT ' : '') + '-' + dmg, crit ? '#ffd94d' : '#ff8a7a', crit);
+  burst(defender.x, defender.y, defender.side === 'hero' ? '#ffb59a' : '#a8d8e8', crit ? 22 : 13);
+  if (attacker && attacker.side === 'hero') G.stats.dealt += dmg;
+  if (defender.side === 'hero') G.stats.taken += dmg;
+  if (crit) { sfx.crit(); G.shake = Math.max(G.shake, 5); } else sfx.hit();
+  logLine(attacker.name + ' hits ' + defender.name + ' for ' + dmg + (crit ? ' (critical!)' : '') + '.');
+  if (defender.hp <= 0) killUnit(attacker, defender);
+  return dmg;
+}
+function killUnit(attacker, unit) {
+  unit.hp = 0; unit.dead = G.time;
+  floater(unit.x, unit.y, 'DOWN', '#ffffff', true);
+  burst(unit.x, unit.y, unit.color, 30);
+  sfx.death();
+  logLine(unit.name + ' goes down.');
+  if (unit.side === 'foe' && attacker && attacker.side === 'hero') G.stats.kills++;
+  if (G.selected && G.selected.id === unit.id) selectUnit(null);
+  checkEnd();
+}
+function healUnit(source, target, amount) {
+  const healed = Math.min(amount, target.maxHp - target.hp);
+  target.hp += healed; target.stunned = false;
+  floater(target.x, target.y, '+' + healed, '#9fe8a8', healed >= 10);
+  burst(target.x, target.y, '#b8f0c0', 16);
+  sfx.heal();
+  if (source && source.side === 'hero') G.stats.healed += healed;
+  logLine(source.name + ' kindles ' + target.name + ' for ' + healed + ' HP.');
+}
+async function doAttack(attacker, defender) {
+  attacker.ap--; attacker.bonus = 0;
+  const base = damagePreview(attacker, defender);
+  applyDamage(attacker, defender, base);
+  await sleep(340);
+  // Counterattack: a survivor strikes back at half strength if the attacker is in its range.
+  if (defender.hp > 0 && attacker.hp > 0 && !defender.stunned) {
+    const d = manhattan(attacker, defender);
+    if (d >= defender.range[0] && d <= defender.range[1]) {
+      const back = Math.max(1, Math.round(damagePreview(defender, attacker) / 2));
+      logLine(defender.name + ' counterattacks!');
+      applyDamage(defender, attacker, back, { noCrit: true });
+      await sleep(340);
+    }
+  }
+  refreshSelection();
+}
+async function animateMove(unit, path) {
+  for (const step of path) {
+    const fromX = unit.px, fromY = unit.py;
+    const toX = tileX(step.x) + TILE / 2, toY = tileY(step.y) + TILE / 2;
+    const t0 = performance.now();
+    await new Promise(done => {
+      const tick = now => {
+        const t = Math.min(1, (now - t0) / 130);
+        unit.px = fromX + (toX - fromX) * t;
+        unit.py = fromY + (toY - fromY) * t - Math.sin(t * Math.PI) * 7;
+        if (t < 1) requestAnimationFrame(tick); else done();
+      };
+      requestAnimationFrame(tick);
+    });
+    unit.x = step.x; unit.y = step.y;
+  }
+  unit.px = tileX(unit.x) + TILE / 2; unit.py = tileY(unit.y) + TILE / 2;
+}
+/* ---------- abilities (1 AP, 3-round cooldown) ---------- */
+function abilityTargets(unit) {
+  // Returns list of {x,y} tiles the ability may be aimed at, by class.
+  const out = [];
+  const push = (x, y) => { if (inBoard(x, y)) out.push({ x, y }); };
+  if (unit.cls === 'warden') {
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const t = unitAt(unit.x + dx, unit.y + dy);
+      if (t && t.side === 'foe') push(t.x, t.y);
+    }
+  } else if (unit.cls === 'archer') {
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]])
+      for (let i = 1; i <= 4; i++) push(unit.x + dx * i, unit.y + dy * i);
+  } else if (unit.cls === 'tidecaller') {
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++)
+      if (Math.abs(x - unit.x) + Math.abs(y - unit.y) <= 4) push(x, y);
+  } else if (unit.cls === 'scout') {
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++)
+      if (Math.abs(x - unit.x) + Math.abs(y - unit.y) <= 4 && terrainAt(x, y).cost < 99 && !unitAt(x, y)) push(x, y);
+  } else if (unit.cls === 'mender') {
+    for (const u of heroes()) if (manhattan(unit, u) <= 3) push(u.x, u.y);
+  }
+  return out;
+}
+async function useAbility(unit, tx, ty) {
+  unit.ap--; unit.cd = 3;
+  if (unit.cls === 'warden') {
+    const t = unitAt(tx, ty);
+    if (t) { applyDamage(unit, t, 8, { noCrit: true }); if (t.hp > 0) { t.stunned = true; floater(t.x, t.y, 'STUNNED', '#ffe28a', true); logLine(t.name + ' is stunned!'); } }
+    G.shake = Math.max(G.shake, 6);
+  } else if (unit.cls === 'archer') {
+    const dx = Math.sign(tx - unit.x), dy = Math.sign(ty - unit.y);
+    for (let i = 1; i <= 4; i++) {
+      const x = unit.x + dx * i, y = unit.y + dy * i;
+      if (!inBoard(x, y)) break;
+      burst(x, y, '#cdeac8', 5);
+      const t = unitAt(x, y);
+      if (t && t.side === 'foe') applyDamage(unit, t, 9, { noCrit: true });
+    }
+    logLine(unit.name + ' looses a piercing volley!');
+  } else if (unit.cls === 'tidecaller') {
+    for (let y = ty - 1; y <= ty + 1; y++) for (let x = tx - 1; x <= tx + 1; x++) {
+      if (!inBoard(x, y)) continue;
+      burst(x, y, '#7fd4f0', 8);
+      const t = unitAt(x, y);
+      if (t && t.side === 'foe') applyDamage(unit, t, 9, { noCrit: true });
+    }
+    G.shake = Math.max(G.shake, 7);
+    logLine(unit.name + ' calls the breakwater down!');
+  } else if (unit.cls === 'scout') {
+    burst(unit.x, unit.y, '#c792ea', 18);
+    unit.x = tx; unit.y = ty;
+    unit.px = tileX(tx) + TILE / 2; unit.py = tileY(ty) + TILE / 2;
+    unit.bonus = 5;
+    burst(tx, ty, '#c792ea', 18);
+    floater(tx, ty, '+5 next hit', '#e3c8ff');
+    sfx.select();
+    logLine(unit.name + ' shadowsteps behind the line.');
+  } else if (unit.cls === 'mender') {
+    const t = unitAt(tx, ty);
+    if (t) healUnit(unit, t, 14);
+  }
+  await sleep(380);
+  G.mode = 'move';
+  refreshSelection();
+}
+
+/* ---------- selection & player actions ---------- */
+function selectUnit(unit) {
+  G.selected = unit; G.mode = 'move';
+  refreshSelection();
+  if (unit) { sfx.select(); say(unit.name + ', ' + unit.hp + ' of ' + unit.maxHp + ' HP, ' + unit.ap + ' action points.'); }
+}
+function refreshSelection() {
+  const u = G.selected;
+  G.reachable = (u && u.side === 'hero' && u.ap > 0 && G.phase === 'player') ? computeReachable(u) : new Map();
+}
+async function playerClick(x, y) {
+  if (G.busy || G.phase !== 'player' || !inBoard(x, y)) return;
+  const clicked = unitAt(x, y);
+  const sel = G.selected;
+  if (sel && sel.ap > 0 && G.mode === 'ability') {
+    const ok = abilityTargets(sel).some(t => t.x === x && t.y === y);
+    if (ok) { G.busy = true; await useAbility(sel, x, y); G.busy = false; afterPlayerAction(); return; }
+    G.mode = 'move'; refreshSelection(); return;
+  }
+  if (sel && sel.ap > 0 && clicked && clicked.side === 'foe') {
+    const d = manhattan(sel, clicked);
+    if (d >= sel.range[0] && d <= sel.range[1]) {
+      G.busy = true; await doAttack(sel, clicked); G.busy = false; afterPlayerAction(); return;
+    }
+    logLine(clicked.name + ' is out of ' + sel.name + "'s range (" + sel.range[0] + '-' + sel.range[1] + ').');
+    return;
+  }
+  if (clicked && clicked.side === 'hero') { selectUnit(clicked); return; }
+  if (sel && sel.ap > 0 && G.reachable.has(key(x, y))) {
+    const dest = G.reachable.get(key(x, y));
+    G.busy = true; sfx.move();
+    sel.ap--;
+    await animateMove(sel, dest.path);
+    logLine(sel.name + ' moves to ' + terrainAt(x, y).name.toLowerCase() + '.');
+    G.busy = false; refreshSelection(); afterPlayerAction(); return;
+  }
+  if (clicked && clicked.side === 'foe') { selectUnit(clicked); return; }
+  selectUnit(null);
+}
+function afterPlayerAction() {
+  if (G.phase !== 'player') return;
+  if (heroes().every(u => u.ap <= 0)) logLine('Every hero has acted. End the turn (E) when ready.');
+  const sel = G.selected;
+  if (sel && sel.side === 'hero' && sel.ap <= 0) {
+    const next = heroes().find(u => u.ap > 0);
+    if (next) selectUnit(next);
+  }
+  refreshSelection();
+}
+
+/* ---------- enemy AI ----------
+   Each foe scores every tile it can reach: a tile that lets it
+   attack scores by expected damage, a kill bonus, and how hurt
+   the target already is; cover and high ground break ties.
+   With no attack available it advances on the nearest hero,
+   preferring covered ground. The Tyrant prefers its slam.     */
+function foePlan(unit) {
+  const reach = computeReachable(unit);
+  const spots = [{ x: unit.x, y: unit.y, path: [] }, ...reach.values()];
+  let best = null;
+  for (const spot of spots) {
+    const targets = attackableFrom(unit, spot.x, spot.y);
+    for (const t of targets) {
+      const dmg = damagePreview(unit, t, spot.x, spot.y);
+      let score = 100 + dmg * 3 + (t.hp <= dmg ? 60 : 0) + (t.maxHp - t.hp) * 0.7;
+      score += terrainAt(spot.x, spot.y).cover * 4 + terrainAt(spot.x, spot.y).high * 3;
+      score -= manhattan(spot, unit) * 0.4;
+      if (unit.boss) score += 10;
+      if (!best || score > best.score) best = { score, spot, target: t };
+    }
+  }
+  if (best) return best;
+  let bestMove = null;
+  for (const spot of spots) {
+    const nearest = Math.min(...heroes().map(h => Math.abs(h.x - spot.x) + Math.abs(h.y - spot.y)));
+    let score = -nearest * 10 + terrainAt(spot.x, spot.y).cover * 5 + terrainAt(spot.x, spot.y).high * 3;
+    if (unit.range[1] > 1 && nearest < unit.range[0]) score -= 25;   // archers keep their distance
+    if (!bestMove || score > bestMove.score) bestMove = { score, spot, target: null };
+  }
+  return bestMove;
+}
+async function enemyTurn() {
+  if (G.phase !== 'player') return;
+  G.phase = 'enemy'; selectUnit(null); G.busy = true;
+  banner('Enemy turn — round ' + G.round);
+  logLine('The drowned host stirs…');
+  await sleep(650);
+  const order = foes().sort((a, b) => b.speed - a.speed);
+  for (const unit of order) {
+    if (unit.hp <= 0 || G.phase !== 'enemy') continue;
+    if (unit.stunned) { unit.stunned = false; floater(unit.x, unit.y, 'stunned', '#ffe28a'); logLine(unit.name + ' is stunned and loses its turn.'); await sleep(420); continue; }
+    unit.ap = 2;
+    const plan = foePlan(unit);
+    if (plan && plan.spot && (plan.spot.x !== unit.x || plan.spot.y !== unit.y)) {
+      sfx.move();
+      await animateMove(unit, plan.spot.path);
+      unit.ap--;
+    }
+    if (plan && plan.target && plan.target.hp > 0 && unit.hp > 0) {
+      const d = manhattan(unit, plan.target);
+      if (d >= unit.range[0] && d <= unit.range[1]) await doAttack(unit, plan.target);
+    } else if (unit.boss && heroes().some(h => manhattan(unit, h) <= 2)) {
+      // Tide Tyrant slam: every hero within 2 takes 8.
+      logLine('The Tide Tyrant slams the shelf!');
+      G.shake = Math.max(G.shake, 9);
+      for (const h of heroes().filter(h => manhattan(unit, h) <= 2)) applyDamage(unit, h, 8, { noCrit: true });
+      await sleep(420);
+    }
+    if (checkEnd()) { G.busy = false; return; }
+    await sleep(220);
+  }
+  G.busy = false;
+  if (checkEnd()) return;
+  startPlayerTurn();
+}
+function startPlayerTurn() {
+  G.round++; G.phase = 'player';
+  for (const u of heroes()) {
+    u.ap = u.stunned ? 0 : 2;
+    if (u.stunned) { u.stunned = false; logLine(u.name + ' shakes off the stun.'); }
+    if (u.cd > 0) u.cd--;
+    const t = terrainAt(u.x, u.y);
+    if (t.heal && u.hp > 0 && u.hp < u.maxHp) healUnit(u, u, t.heal);
+  }
+  banner('Your turn — round ' + G.round);
+  const first = heroes().find(u => u.ap > 0);
+  if (first) selectUnit(first);
+  say('Your turn, round ' + G.round + '. ' + heroes().length + ' heroes against ' + foes().length + ' foes.');
+}
+function checkEnd() {
+  if (G.phase === 'won' || G.phase === 'lost' || G.phase === 'campaign') return true;
+  if (foes().length === 0) {
+    if (G.mission >= MISSIONS.length - 1) { G.phase = 'campaign'; sfx.win(); banner('The coast is saved!'); }
+    else { G.phase = 'won'; sfx.win(); banner('Mission won!'); }
+    say('Victory in ' + G.round + ' rounds.');
+    return true;
+  }
+  if (heroes().length === 0) {
+    G.phase = 'lost'; sfx.lose(); banner('The lanterns go out…');
+    say('Defeat. Press R to retry the mission.');
+    return true;
+  }
+  return false;
+}
+/* ---------- rendering ---------- */
+G.buttons = [];
+function hash2(x, y) { let h = (x * 374761393 + y * 668265263) ^ 0x5bf03635; h = (h ^ (h >> 13)) * 1274126177; return ((h ^ (h >> 16)) >>> 0) / 4294967295; }
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || 600) + ' ' + size + 'px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+function drawButton(x, y, w, h, label, action, opts) {
+  opts = opts || {};
+  const dis = !!opts.disabled;
+  rr(x, y, w, h, 9);
+  ctx.fillStyle = dis ? '#2a3a48' : (opts.primary ? '#e8a33d' : '#1d4258');
+  ctx.fill();
+  ctx.strokeStyle = dis ? '#3a4c5c' : (opts.primary ? '#ffd28a' : '#3f7d9c');
+  ctx.lineWidth = 1.5; ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + 1, opts.size || 16, dis ? '#7d93a5' : (opts.primary ? '#2a1a05' : '#eaf6fb'), 'center', 700);
+  if (!dis) G.buttons.push({ x, y, w, h, action });
+}
+const TILE_COLORS = { '.': ['#d9c08a', '#cdb27c'], 'g': ['#5e9e5a', '#548f50'], 'f': ['#3d7a4a', '#356b40'],
+                      'r': ['#8d8578', '#7e7668'], '~': ['#1d6f96', '#1a6489'], 's': ['#c9b078', '#bda26a'] };
+function drawTerrain(x, y) {
+  const ch = G.grid[y][x], px = tileX(x), py = tileY(y);
+  const cols = TILE_COLORS[ch];
+  ctx.fillStyle = cols[(x + y) % 2];
+  ctx.fillRect(px, py, TILE, TILE);
+  const h1 = hash2(x, y), h2 = hash2(x + 40, y + 9), h3 = hash2(x + 9, y + 40);
+  if (ch === 'g' || ch === '.') {
+    ctx.strokeStyle = ch === 'g' ? 'rgba(30,80,35,.55)' : 'rgba(140,110,60,.5)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 4; i++) {
+      const gx = px + 10 + hash2(x * 4 + i, y) * 56, gy = py + 14 + hash2(x, y * 4 + i) * 50;
+      ctx.beginPath(); ctx.moveTo(gx, gy); ctx.lineTo(gx - 3, gy - 8); ctx.moveTo(gx + 4, gy); ctx.lineTo(gx + 6, gy - 9); ctx.stroke();
+    }
+  } else if (ch === 'f') {
+    for (const [ox, oy, s] of [[20, 26, 1], [48, 20, 0.8], [36, 50, 1.1]]) {
+      const cx = px + ox + (h1 - 0.5) * 6, cy = py + oy;
+      ctx.fillStyle = '#5a4028'; ctx.fillRect(cx - 2.5, cy + 12 * s, 5, 9 * s);
+      ctx.fillStyle = '#1f5c33';
+      for (let i = 0; i < 3; i++) {
+        const wdt = (22 - i * 5) * s, yy = cy + 14 * s - i * 11 * s;
+        ctx.beginPath(); ctx.moveTo(cx - wdt / 2, yy); ctx.lineTo(cx + wdt / 2, yy); ctx.lineTo(cx, yy - 15 * s); ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,.16)';
+      ctx.beginPath(); ctx.moveTo(cx, cy - 20 * s); ctx.lineTo(cx + 5 * s, cy - 8 * s); ctx.lineTo(cx, cy - 8 * s); ctx.closePath(); ctx.fill();
+    }
+    text('cover −2', px + TILE / 2, py + TILE - 9, 10, 'rgba(235,255,240,.75)', 'center', 700);
+  } else if (ch === 'r') {
+    ctx.fillStyle = '#6e665a';
+    ctx.beginPath();
+    ctx.moveTo(px + 8, py + 62); ctx.lineTo(px + 24, py + 26); ctx.lineTo(px + 44, py + 14);
+    ctx.lineTo(px + 64, py + 34); ctx.lineTo(px + 68, py + 62); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#9a927f';
+    ctx.beginPath(); ctx.moveTo(px + 24, py + 26); ctx.lineTo(px + 44, py + 14); ctx.lineTo(px + 52, py + 40); ctx.lineTo(px + 34, py + 48); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    ctx.beginPath(); ctx.moveTo(px + 38, py + 18); ctx.lineTo(px + 44, py + 14); ctx.lineTo(px + 48, py + 24); ctx.lineTo(px + 42, py + 27); ctx.closePath(); ctx.fill();
+    text('high +2', px + TILE / 2, py + TILE - 9, 10, 'rgba(255,250,235,.8)', 'center', 700);
+  } else if (ch === '~') {
+    ctx.strokeStyle = 'rgba(190,235,255,.55)'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const wy = py + 18 + i * 20, ph = G.time / 600 + h1 * 6 + i;
+      ctx.beginPath();
+      for (let sx = 6; sx <= TILE - 6; sx += 6) {
+        const yy = wy + Math.sin(ph + sx / 11) * 3;
+        if (sx === 6) ctx.moveTo(px + sx, yy); else ctx.lineTo(px + sx, yy);
+      }
+      ctx.stroke();
+    }
+  } else if (ch === 's') {
+    const glow = ctx.createRadialGradient(px + 38, py + 34, 4, px + 38, py + 34, 44);
+    glow.addColorStop(0, 'rgba(255,214,120,.75)'); glow.addColorStop(1, 'rgba(255,214,120,0)');
+    ctx.fillStyle = glow; ctx.fillRect(px, py, TILE, TILE);
+    ctx.fillStyle = '#4a3a22'; ctx.fillRect(px + 35, py + 30, 6, 34);
+    rr(px + 27, py + 12, 22, 24, 4); ctx.fillStyle = '#2c2417'; ctx.fill();
+    rr(px + 30, py + 15, 16, 18, 3); ctx.fillStyle = '#ffd678'; ctx.fill();
+    text('heal 4', px + TILE / 2, py + TILE - 9, 10, 'rgba(90,60,10,.85)', 'center', 700);
+  }
+  ctx.strokeStyle = 'rgba(10,30,45,.28)'; ctx.lineWidth = 1;
+  ctx.strokeRect(px + 0.5, py + 0.5, TILE - 1, TILE - 1);
+}
+function drawUnit(u) {
+  const dead = u.hp <= 0;
+  const fade = dead ? Math.max(0, 1 - (G.time - u.dead) / 700) : 1;
+  if (fade <= 0) return;
+  const cx = u.px, cy = u.py + Math.sin(G.time / 480 + u.id * 1.7) * (dead ? 0 : 1.6);
+  const R = u.boss ? 30 : 25;
+  ctx.save(); ctx.globalAlpha = fade;
+  // shadow + team ring
+  ctx.fillStyle = 'rgba(0,0,0,.3)';
+  ctx.beginPath(); ctx.ellipse(cx, cy + R - 2, R * 0.85, 8, 0, 0, Math.PI * 2); ctx.fill();
+  const exhausted = u.side === 'hero' && u.ap <= 0 && G.phase === 'player';
+  const grad = ctx.createRadialGradient(cx - 8, cy - 12, 6, cx, cy, R + 4);
+  grad.addColorStop(0, exhausted ? '#9aa5ad' : u.color);
+  grad.addColorStop(1, exhausted ? '#5c666e' : u.dark);
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = u.side === 'hero' ? '#ffe1a0' : '#9fd4e8';
+  ctx.stroke();
+  if (u.flash > 0) { ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fillStyle = 'rgba(255,80,60,' + (u.flash * 0.55) + ')'; ctx.fill(); }
+  // class glyph
+  ctx.strokeStyle = 'rgba(255,255,255,.92)'; ctx.fillStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  if (u.cls === 'warden' || u.cls === 'brute') {
+    ctx.beginPath(); ctx.moveTo(cx, cy - 14); ctx.lineTo(cx + 11, cy - 9); ctx.lineTo(cx + 11, cy + 4);
+    ctx.quadraticCurveTo(cx + 11, cy + 13, cx, cy + 17); ctx.quadraticCurveTo(cx - 11, cy + 13, cx - 11, cy + 4);
+    ctx.lineTo(cx - 11, cy - 9); ctx.closePath(); ctx.stroke();
+  } else if (u.cls === 'archer' || u.cls === 'spitter') {
+    ctx.beginPath(); ctx.arc(cx - 4, cy, 14, -1.15, 1.15); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 3, cy - 13); ctx.lineTo(cx + 3, cy + 13); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx - 8, cy); ctx.lineTo(cx + 13, cy); ctx.moveTo(cx + 13, cy); ctx.lineTo(cx + 7, cy - 4); ctx.moveTo(cx + 13, cy); ctx.lineTo(cx + 7, cy + 4); ctx.stroke();
+  } else if (u.cls === 'tidecaller' || u.cls === 'tyrant') {
+    ctx.beginPath();
+    for (let i = 0; i <= 20; i++) { const xx = cx - 15 + i * 1.5, yy = cy + Math.sin(i / 3.2) * 6; i === 0 ? ctx.moveTo(xx, yy) : ctx.lineTo(xx, yy); }
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy - 11, 4.5, 0, Math.PI * 2); ctx.fill();
+  } else if (u.cls === 'scout' || u.cls === 'wraith') {
+    ctx.beginPath(); ctx.moveTo(cx - 12, cy + 12); ctx.lineTo(cx + 10, cy - 12); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 10, cy - 12); ctx.lineTo(cx + 2, cy - 11); ctx.moveTo(cx + 10, cy - 12); ctx.lineTo(cx + 9, cy - 4); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx - 12, cy - 6); ctx.lineTo(cx - 2, cy + 4); ctx.stroke();
+  } else if (u.cls === 'mender') {
+    ctx.fillRect(cx - 3.5, cy - 13, 7, 26); ctx.fillRect(cx - 13, cy - 3.5, 26, 7);
+  } else { // husk
+    ctx.beginPath(); ctx.arc(cx - 6, cy - 4, 3.4, 0, Math.PI * 2); ctx.arc(cx + 6, cy - 4, 3.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx, cy + 9, 7, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  }
+  if (u.boss) {
+    ctx.fillStyle = '#ffd94d';
+    ctx.beginPath();
+    ctx.moveTo(cx - 14, cy - R + 2); ctx.lineTo(cx - 9, cy - R - 11); ctx.lineTo(cx - 3, cy - R + 1);
+    ctx.lineTo(cx + 3, cy - R - 13); ctx.lineTo(cx + 9, cy - R + 1); ctx.lineTo(cx + 14, cy - R - 10);
+    ctx.lineTo(cx + 15, cy - R + 4); ctx.closePath(); ctx.fill();
+  }
+  if (u.stunned && !dead) text('✦ ✦', cx, cy - R - 9, 14, '#ffe28a', 'center', 800);
+  // HP bar + AP pips
+  if (!dead) {
+    const bw = 52, bx = cx - bw / 2, by = cy + R + 4;
+    rr(bx, by, bw, 8, 4); ctx.fillStyle = 'rgba(8,20,30,.75)'; ctx.fill();
+    const frac = Math.max(0, u.hp / u.maxHp);
+    rr(bx + 1, by + 1, (bw - 2) * frac, 6, 3);
+    ctx.fillStyle = frac > 0.5 ? '#7fe08a' : frac > 0.25 ? '#ffd94d' : '#ff7a6a'; ctx.fill();
+    text(u.hp + '', cx, by + 4.5, 9, '#0a1a26', 'center', 800);
+    if (u.side === 'hero') for (let i = 0; i < 2; i++) {
+      ctx.beginPath(); ctx.arc(cx - 8 + i * 16, by + 17, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = i < u.ap ? '#ffd94d' : 'rgba(255,255,255,.25)'; ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+function drawHighlights() {
+  const sel = G.selected;
+  if (!sel || G.phase !== 'player') return;
+  if (G.mode === 'ability' && sel.side === 'hero') {
+    for (const t of abilityTargets(sel)) {
+      ctx.fillStyle = 'rgba(199,146,234,.4)';
+      ctx.fillRect(tileX(t.x) + 2, tileY(t.y) + 2, TILE - 4, TILE - 4);
+      ctx.strokeStyle = '#e3c8ff'; ctx.lineWidth = 2;
+      ctx.strokeRect(tileX(t.x) + 3, tileY(t.y) + 3, TILE - 6, TILE - 6);
+    }
+    // AoE preview around hover for the tidecaller
+    if (sel.cls === 'tidecaller' && G.hover) {
+      ctx.fillStyle = 'rgba(94,200,230,.45)';
+      ctx.fillRect(tileX(G.hover.x - 1), tileY(G.hover.y - 1), TILE * 3, TILE * 3);
+    }
+    return;
+  }
+  if (sel.side !== 'hero' || sel.ap <= 0) return;
+  for (const spot of G.reachable.values()) {
+    ctx.fillStyle = 'rgba(80,170,255,.32)';
+    ctx.fillRect(tileX(spot.x) + 2, tileY(spot.y) + 2, TILE - 4, TILE - 4);
+    ctx.beginPath(); ctx.arc(tileX(spot.x) + TILE / 2, tileY(spot.y) + TILE / 2, 5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(210,240,255,.9)'; ctx.fill();
+  }
+  // path preview to hovered reachable tile
+  if (G.hover && G.reachable.has(key(G.hover.x, G.hover.y))) {
+    const path = G.reachable.get(key(G.hover.x, G.hover.y)).path;
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.setLineDash([1, 10]);
+    ctx.beginPath(); ctx.moveTo(sel.px, sel.py);
+    for (const p of path) ctx.lineTo(tileX(p.x) + TILE / 2, tileY(p.y) + TILE / 2);
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  // attackable foes: red ring + damage preview
+  for (const foe of attackableFrom(sel, sel.x, sel.y)) {
+    const cx = tileX(foe.x) + TILE / 2, cy = tileY(foe.y) + TILE / 2;
+    ctx.strokeStyle = '#ff5a4d'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.arc(cx, cy, 33 + Math.sin(G.time / 220) * 2.5, 0, Math.PI * 2); ctx.stroke();
+    const dmg = damagePreview(sel, foe);
+    rr(cx - 30, tileY(foe.y) - 4, 60, 20, 6); ctx.fillStyle = 'rgba(90,16,10,.88)'; ctx.fill();
+    text('⚔ ' + dmg + (foe.hp <= dmg ? '  KILL' : ''), cx, tileY(foe.y) + 6, 12, '#ffd9d2', 'center', 800);
+  }
+}
+function drawTopBar() {
+  const m = MISSIONS[G.mission];
+  text('🌊 Tideglass Tactics', 36, 34, 27, '#f4e9cf', 'left', 800);
+  text(m.name + '   ·   Round ' + G.round + '   ·   ' +
+       (G.phase === 'player' ? 'Your turn' : G.phase === 'enemy' ? 'Enemy turn' : G.phase),
+       36, 66, 15, '#a8c8dc', 'left', 600);
+  // turn order strip: living units by speed
+  const order = G.units.filter(u => u.hp > 0).sort((a, b) => b.speed - a.speed);
+  text('TURN ORDER', 560, 24, 11, '#7fa6bc', 'left', 800);
+  order.forEach((u, i) => {
+    const x = 560 + i * 46, y = 52;
+    const active = (G.phase === 'player' && u.side === 'hero' && u.ap > 0) || (G.phase === 'enemy' && u.side === 'foe');
+    ctx.beginPath(); ctx.arc(x + 17, y, 17, 0, Math.PI * 2);
+    ctx.fillStyle = u.color; ctx.fill();
+    ctx.lineWidth = active ? 3.5 : 1.5;
+    ctx.strokeStyle = active ? '#ffd94d' : (u.side === 'hero' ? '#ffe1a0' : '#9fd4e8'); ctx.stroke();
+    text(u.icon, x + 17, y + 1, 15, '#10222f', 'center', 800);
+    text(u.speed + '', x + 17, y + 27, 10, '#7fa6bc', 'center', 700);
+  });
+  drawButton(1160, 22, 84, 34, G.sound ? '🔊 Sound' : '🔇 Muted', () => { G.sound = !G.sound; }, { size: 13 });
+}
+function drawPanel() {
+  const px = 892, pw = 352;
+  rr(px, 118, pw, 608, 14); ctx.fillStyle = 'rgba(13,34,50,.92)'; ctx.fill();
+  ctx.strokeStyle = '#2a5a78'; ctx.lineWidth = 1.5; ctx.stroke();
+  const sel = G.selected;
+  let y = 148;
+  if (sel) {
+    ctx.beginPath(); ctx.arc(px + 42, y + 22, 27, 0, Math.PI * 2);
+    ctx.fillStyle = sel.color; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = sel.side === 'hero' ? '#ffe1a0' : '#9fd4e8'; ctx.stroke();
+    text(sel.icon, px + 42, y + 23, 24, '#10222f', 'center', 800);
+    text(sel.name, px + 82, y + 10, 19, '#f4e9cf', 'left', 800);
+    text(CLASSES[sel.cls].label + (sel.side === 'hero' ? '  ·  your hero' : '  ·  enemy'), px + 82, y + 34, 13, '#a8c8dc', 'left', 600);
+    y += 66;
+    // HP bar
+    rr(px + 20, y, pw - 40, 16, 8); ctx.fillStyle = '#0a1e2e'; ctx.fill();
+    const frac = Math.max(0, sel.hp / sel.maxHp);
+    rr(px + 21, y + 1, (pw - 42) * frac, 14, 7);
+    ctx.fillStyle = frac > 0.5 ? '#7fe08a' : frac > 0.25 ? '#ffd94d' : '#ff7a6a'; ctx.fill();
+    text(sel.hp + ' / ' + sel.maxHp + ' HP', px + pw / 2, y + 8.5, 12, '#0a1a26', 'center', 800);
+    y += 34;
+    const rows = [
+      ['⚔ Attack', sel.atk + (sel.bonus ? ' (+' + sel.bonus + ')' : '')],
+      ['🛡 Defence', sel.def], ['👢 Move', sel.move + ' tiles'],
+      ['🎯 Range', sel.range[0] === sel.range[1] ? sel.range[0] : sel.range[0] + '–' + sel.range[1]],
+      ['◆ Actions', sel.side === 'hero' ? sel.ap + ' / 2' : '—'],
+      ['⛰ Terrain', terrainAt(sel.x, sel.y).name.replace('Lantern shrine', 'Shrine').replace('Pine copse', 'Forest').replace('Rock shelf', 'Rock')],
+    ];
+    for (let i = 0; i < rows.length; i++) {
+      const colX = px + 20 + (i % 2) * 168, rowY = y + Math.floor(i / 2) * 26;
+      text(rows[i][0], colX, rowY, 13.5, '#8fb8ce', 'left', 600);
+      text(rows[i][1] + '', colX + 154, rowY, 13.5, '#f4e9cf', 'right', 800);
+    }
+    y += 86;
+    if (sel.side === 'hero' && sel.ability) {
+      rr(px + 20, y, pw - 40, 74, 10); ctx.fillStyle = 'rgba(94,53,144,.35)'; ctx.fill();
+      ctx.strokeStyle = '#8a5fc0'; ctx.lineWidth = 1.2; ctx.stroke();
+      text('✦ ' + sel.ability + (sel.cd > 0 ? '  (ready in ' + sel.cd + ')' : ''), px + 34, y + 18, 15, '#e3c8ff', 'left', 800);
+      wrapText(sel.abilityText, px + 34, y + 42, pw - 68, 13, '#cdb8ea');
+      y += 86;
+      const canAbility = G.phase === 'player' && sel.ap > 0 && sel.cd <= 0 && !G.busy;
+      drawButton(px + 20, y, 152, 42, G.mode === 'ability' ? '✕ Cancel (Esc)' : '✦ Use ability',
+        () => { G.mode = G.mode === 'ability' ? 'move' : 'ability'; refreshSelection(); },
+        { disabled: !canAbility, size: 14 });
+      drawButton(px + 180, y, 152, 42, '⏭ Wait (W)',
+        () => { sel.ap = 0; logLine(sel.name + ' waits.'); afterPlayerAction(); },
+        { disabled: !(G.phase === 'player' && sel.ap > 0 && !G.busy), size: 14 });
+      y += 56;
+    }
+  } else {
+    text('Select a hero', px + 20, y + 6, 19, '#f4e9cf', 'left', 800);
+    wrapText('Click a gold-ringed hero to see where it can move (blue) and whom it can strike (red). Each hero has 2 action points a turn: move, attack, or use its ability.', px + 20, y + 36, pw - 40, 14, '#a8c8dc');
+    y += 118;
+  }
+  drawButton(px + 20, 648, pw - 40, 52, G.phase === 'enemy' ? 'Enemy is moving…' : 'End turn  ⏎  (E)',
+    () => enemyTurn(), { primary: true, disabled: G.phase !== 'player' || G.busy, size: 18 });
+  // objective + log
+  let ly = Math.max(y + 8, 430);
+  text('OBJECTIVE', px + 20, ly, 11, '#7fa6bc', 'left', 800); ly += 20;
+  ly = wrapText(MISSIONS[G.mission].objective + '  Foes left: ' + foes().length + '.', px + 20, ly, pw - 40, 13.5, '#d8ecf6') + 8;
+  text('BATTLE LOG', px + 20, ly, 11, '#7fa6bc', 'left', 800); ly += 20;
+  for (const line of G.log.slice(0, 4)) { if (ly > 600) break; ly = wrapText('· ' + line, px + 20, ly, pw - 40, 12.5, '#9fc2d6') + 3; }
+}
+function wrapText(str, x, y, maxW, size, color) {
+  ctx.font = '600 ' + size + 'px "Segoe UI", system-ui, sans-serif';
+  const words = String(str).split(' ');
+  let line = '', cy = y;
+  for (const w of words) {
+    const trial = line ? line + ' ' + w : w;
+    if (ctx.measureText(trial).width > maxW && line) {
+      text(line, x, cy, size, color, 'left', 600); cy += size + 5; line = w;
+    } else line = trial;
+  }
+  if (line) { text(line, x, cy, size, color, 'left', 600); cy += size + 5; }
+  return cy;
+}
+function drawBottomHint() {
+  text('Click hero → blue moves · red foe attacks · E end turn · Tab next · R restart',
+       36, 756, 14.5, '#8fb8ce', 'left', 600);
+  if (G.hover && inBoard(G.hover.x, G.hover.y)) {
+    const t = terrainAt(G.hover.x, G.hover.y);
+    const u = unitAt(G.hover.x, G.hover.y);
+    text((u ? u.name + ' · ' : '') + t.name + (t.cover ? ' (cover −2)' : t.high ? ' (high +2)' : t.heal ? ' (heal 4)' : t.cost >= 99 ? ' (impassable)' : ''),
+         872, 756, 14.5, '#d8ecf6', 'right', 700);
+  }
+}
+function drawOverlay() {
+  if (G.phase === 'player' || G.phase === 'enemy') return;
+  ctx.fillStyle = 'rgba(6,18,30,.72)'; ctx.fillRect(0, 0, W, H);
+  const cx = W / 2;
+  if (G.phase === 'title') {
+    text('🌊', cx, 128, 54, '#fff', 'center', 400);
+    text('TIDEGLASS TACTICS', cx, 196, 58, '#f4e9cf', 'center', 800);
+    text('Five lantern-wardens. A drowning coast. Three missions against the drowned host.', cx, 240, 19, '#a8d8ea', 'center', 600);
+    // hero roster preview
+    const roster = ['warden', 'archer', 'tidecaller', 'scout', 'mender'];
+    roster.forEach((cls, i) => {
+      const c = CLASSES[cls], x = cx - 320 + i * 160, y = 330;
+      ctx.beginPath(); ctx.arc(x, y, 34, 0, Math.PI * 2); ctx.fillStyle = c.color; ctx.fill();
+      ctx.lineWidth = 3.5; ctx.strokeStyle = '#ffe1a0'; ctx.stroke();
+      text(c.icon, x, y + 1, 30, '#10222f', 'center', 800);
+      text(c.label.replace('Lantern ', '').replace('Gull ', '').replace('Reef ', ''), x, y + 56, 15, '#f4e9cf', 'center', 700);
+      text('✦ ' + c.ability, x, y + 78, 12.5, '#cdb8ea', 'center', 600);
+    });
+    const lines = [
+      'Each hero has 2 action points: move over the grid (forest and rock cost 2), attack in range, or unleash an ability.',
+      'Forest cover blunts damage, rock shelves hit harder, shrines heal, deep water blocks. Survivors counterattack.',
+      'The drowned hunt your weakest reachable hero — protect the Mender, stun the Brute, break the Tide Tyrant.',
+    ];
+    lines.forEach((l, i) => text(l, cx, 452 + i * 28, 16, '#cfe6f2', 'center', 600));
+    drawButton(cx - 150, 556, 300, 60, '▶  Start Mission 1', () => { loadMission(0); const f = heroes()[0]; if (f) selectUnit(f); }, { primary: true, size: 21 });
+    text('Mouse or keyboard · Tab cycles heroes · E ends the turn · sound on the top right', cx, 656, 14, '#7fa6bc', 'center', 600);
+    return;
+  }
+  const won = G.phase === 'won' || G.phase === 'campaign';
+  text(won ? '🏮' : '🌑', cx, 210, 58, '#fff', 'center', 400);
+  text(G.phase === 'campaign' ? 'THE COAST IS SAVED' : won ? 'MISSION WON' : 'THE LANTERNS GO OUT',
+       cx, 286, 46, won ? '#ffe1a0' : '#a8c8dc', 'center', 800);
+  text(MISSIONS[G.mission].name + ' · settled in ' + G.round + ' rounds', cx, 332, 18, '#cfe6f2', 'center', 600);
+  const stats = [['Damage dealt', G.stats.dealt], ['Damage taken', G.stats.taken], ['Foes felled', G.stats.kills], ['Healing done', G.stats.healed]];
+  stats.forEach(([label, v], i) => {
+    const x = cx - 330 + i * 220;
+    rr(x - 92, 372, 184, 92, 12); ctx.fillStyle = 'rgba(20,50,74,.9)'; ctx.fill();
+    ctx.strokeStyle = '#2a5a78'; ctx.stroke();
+    text(v + '', x, 406, 34, '#f4e9cf', 'center', 800);
+    text(label, x, 440, 13.5, '#8fb8ce', 'center', 700);
+  });
+  if (G.phase === 'won')
+    drawButton(cx - 160, 512, 320, 58, '▶  ' + MISSIONS[G.mission + 1].name.split(' — ')[0] + ': ' + MISSIONS[G.mission + 1].name.split(' — ')[1],
+      () => { loadMission(G.mission + 1); const f = heroes()[0]; if (f) selectUnit(f); }, { primary: true, size: 18 });
+  else if (G.phase === 'campaign')
+    drawButton(cx - 160, 512, 320, 58, '↻  Play the campaign again',
+      () => { loadMission(0); const f = heroes()[0]; if (f) selectUnit(f); }, { primary: true, size: 18 });
+  else
+    drawButton(cx - 160, 512, 320, 58, '↻  Retry this mission',
+      () => { loadMission(G.mission); const f = heroes()[0]; if (f) selectUnit(f); }, { primary: true, size: 18 });
+}
+function draw() {
+  G.buttons = [];
+  ctx.save();
+  if (G.shake > 0.2) { ctx.translate((rnd() - 0.5) * G.shake, (rnd() - 0.5) * G.shake); G.shake *= 0.86; }
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#10293e'); bg.addColorStop(1, '#0a1c2c');
+  ctx.fillStyle = bg; ctx.fillRect(-12, -12, W + 24, H + 24);
+  if (G.grid.length) {
+    // board frame
+    rr(BX - 10, BY - 10, COLS * TILE + 20, ROWS * TILE + 20, 14);
+    ctx.fillStyle = '#081826'; ctx.fill();
+    ctx.strokeStyle = '#2a5a78'; ctx.lineWidth = 2; ctx.stroke();
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) drawTerrain(x, y);
+    drawHighlights();
+    if (G.hover && inBoard(G.hover.x, G.hover.y)) {
+      ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 2.5;
+      ctx.strokeRect(tileX(G.hover.x) + 2, tileY(G.hover.y) + 2, TILE - 4, TILE - 4);
+    }
+    ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
+    ctx.strokeRect(tileX(G.cursor.x) + 5, tileY(G.cursor.y) + 5, TILE - 10, TILE - 10);
+    ctx.setLineDash([]);
+    const sorted = [...G.units].sort((a, b) => a.py - b.py);
+    for (const u of sorted) drawUnit(u);
+    if (G.selected && G.selected.hp > 0) {
+      const s = G.selected;
+      ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.arc(s.px, s.py, 34 + Math.sin(G.time / 260) * 3, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  drawTopBar();
+  if (G.grid.length) { drawPanel(); drawBottomHint(); }
+  // floaters & particles
+  for (const p of G.particles) {
+    const age = G.time - p.born;
+    ctx.globalAlpha = Math.max(0, 1 - age / p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x + p.vx * age / 16, p.y + p.vy * age / 16 + age * age / 9000, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const f of G.floaters) {
+    const age = G.time - f.born;
+    ctx.globalAlpha = Math.max(0, 1 - age / 1250);
+    text(f.text, f.x, f.y - age / 22, f.big ? 24 : 19, f.color, 'center', 800);
+  }
+  ctx.globalAlpha = 1;
+  if (G.banner && G.time < G.bannerUntil && G.phase !== 'title') {
+    const a = Math.min(1, (G.bannerUntil - G.time) / 500);
+    ctx.globalAlpha = a * 0.92;
+    rr(W / 2 - 330, 84, 660, 46, 12); ctx.fillStyle = 'rgba(8,26,40,.88)'; ctx.fill();
+    ctx.strokeStyle = '#e8a33d'; ctx.lineWidth = 1.5; ctx.stroke();
+    text(G.banner, W / 2, 108, 21, '#ffe1a0', 'center', 800);
+    ctx.globalAlpha = 1;
+  }
+  drawOverlay();
+  ctx.restore();
+}
+function frame(now) {
+  G.time = now;
+  for (const u of G.units) if (u.flash > 0) u.flash = Math.max(0, u.flash - 0.045);
+  G.floaters = G.floaters.filter(f => now - f.born < 1300);
+  G.particles = G.particles.filter(p => now - p.born < p.life);
+  draw();
+  requestAnimationFrame(frame);
+}
+/* ---------- input ---------- */
+function canvasPos(evt) {
+  const r = cv.getBoundingClientRect();
+  return { x: (evt.clientX - r.left) * W / r.width, y: (evt.clientY - r.top) * H / r.height };
+}
+function tileFromPos(p) {
+  const x = Math.floor((p.x - BX) / TILE), y = Math.floor((p.y - BY) / TILE);
+  return inBoard(x, y) ? { x, y } : null;
+}
+cv.addEventListener('mousemove', evt => { G.hover = tileFromPos(canvasPos(evt)); });
+cv.addEventListener('click', evt => {
+  cv.focus();
+  const p = canvasPos(evt);
+  for (const b of G.buttons) {
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return; }
+  }
+  const t = tileFromPos(p);
+  if (t) { G.cursor = t; playerClick(t.x, t.y); }
+});
+cv.addEventListener('keydown', evt => {
+  const k = evt.key;
+  if (k === 'Tab') {
+    evt.preventDefault();
+    if (G.phase !== 'player') return;
+    const ready = heroes().filter(u => u.ap > 0);
+    if (!ready.length) return;
+    const idx = G.selected ? ready.findIndex(u => u.id === G.selected.id) : -1;
+    const next = ready[(idx + 1) % ready.length];
+    selectUnit(next); G.cursor = { x: next.x, y: next.y };
+  } else if (k.startsWith('Arrow')) {
+    evt.preventDefault();
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[k];
+    G.cursor = { x: Math.max(0, Math.min(COLS - 1, G.cursor.x + d[0])), y: Math.max(0, Math.min(ROWS - 1, G.cursor.y + d[1])) };
+    G.hover = { ...G.cursor };
+  } else if (k === 'Enter' || k === ' ') {
+    evt.preventDefault();
+    if (G.phase === 'title') { loadMission(0); const f = heroes()[0]; if (f) selectUnit(f); }
+    else playerClick(G.cursor.x, G.cursor.y);
+  } else if (k === 'Escape') {
+    if (G.mode === 'ability') { G.mode = 'move'; refreshSelection(); } else selectUnit(null);
+  } else if (k === 'e' || k === 'E') {
+    if (G.phase === 'player' && !G.busy) enemyTurn();
+  } else if (k === 'w' || k === 'W') {
+    const s = G.selected;
+    if (s && s.side === 'hero' && s.ap > 0 && G.phase === 'player') { s.ap = 0; logLine(s.name + ' waits.'); afterPlayerAction(); }
+  } else if (k === 'q' || k === 'Q') {
+    const s = G.selected;
+    if (s && s.side === 'hero' && s.ap > 0 && s.cd <= 0 && G.phase === 'player') { G.mode = G.mode === 'ability' ? 'move' : 'ability'; refreshSelection(); }
+  } else if (k === 'r' || k === 'R') {
+    if (G.phase !== 'title') { loadMission(G.mission); const f = heroes()[0]; if (f) selectUnit(f); }
+  }
+});
+
+/* ---------- screenshot staging (?shot=start|play|ability|end&seed=n) ----------
+   Real game states, staged deterministically so screenshots repeat:
+   the same loadMission / selectUnit / ability code a player uses. */
+function stageShot(shot) {
+  G.sound = false;
+  if (shot === 'start') { loadMission(0); G.phase = 'title'; selectUnit(null); return; }
+  if (shot === 'play') {
+    loadMission(0); G.round = 3;
+    // a mid-battle board: heroes advanced, some wounds on both sides
+    const place = (cls, x, y, hp) => { const u = G.units.find(v => v.cls === cls && v.side === 'hero'); u.x = x; u.y = y; u.px = tileX(x) + TILE / 2; u.py = tileY(y) + TILE / 2; if (hp) u.hp = hp; return u; };
+    place('warden', 5, 3, 27); place('tidecaller', 4, 5, 20); place('scout', 6, 5, 18); place('mender', 3, 6, 23);
+    const archer = place('archer', 5, 6, 22);
+    const husk = G.units.find(v => v.cls === 'husk'); husk.x = 7; husk.y = 5; husk.px = tileX(7) + TILE / 2; husk.py = tileY(5) + TILE / 2; husk.hp = 11;
+    const brute = G.units.find(v => v.cls === 'brute'); brute.hp = 29;
+    logLine('Sella Gullwing hits Drowned Husk for 9.');
+    logLine('Bram the Warden moves to lantern shrine.');
+    logLine('The drowned host stirs…');
+    banner('Your turn — round 3'); G.bannerUntil = G.time + 60000;
+    selectUnit(archer); G.hover = { x: 6, y: 6 }; G.cursor = { x: 5, y: 6 };
+    return;
+  }
+  if (shot === 'ability') {
+    loadMission(2); G.round = 4;
+    const place = (cls, side, x, y, hp) => { const u = G.units.find(v => v.cls === cls && v.side === side); u.x = x; u.y = y; u.px = tileX(x) + TILE / 2; u.py = tileY(y) + TILE / 2; if (hp) u.hp = hp; return u; };
+    place('warden', 'hero', 6, 3, 24); place('archer', 'hero', 3, 2, 22);
+    place('scout', 'hero', 7, 6, 19); place('mender', 'hero', 3, 5, 23);
+    const mage = place('tidecaller', 'hero', 6, 6, 20);
+    const tyrant = G.units.find(v => v.cls === 'tyrant'); tyrant.hp = 41;
+    logLine('Noor Tidecaller raises the breakwater…');
+    logLine('The Tide Tyrant slams the shelf!');
+    banner('Mission 3 — The Tide Tyrant'); G.bannerUntil = G.time + 60000;
+    selectUnit(mage); G.mode = 'ability'; G.hover = { x: 8, y: 4 }; G.cursor = { x: 8, y: 4 };
+    refreshSelection();
+    return;
+  }
+  if (shot === 'end') {
+    loadMission(2); G.round = 7;
+    G.stats = { dealt: 148, taken: 63, kills: 8, healed: 28 };
+    for (const f of foes()) { f.hp = 0; f.dead = -10000; }
+    G.phase = 'campaign';
+    return;
+  }
+  loadMission(0); G.phase = 'title'; selectUnit(null);
+}
+
+/* ---------- boot ---------- */
+const params = new URLSearchParams(location.search);
+seedRng(parseInt(params.get('seed') || '7', 10) * 2654435761);
+const shot = params.get('shot');
+if (shot) stageShot(shot);
+else { loadMission(0); G.phase = 'title'; selectUnit(null); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
